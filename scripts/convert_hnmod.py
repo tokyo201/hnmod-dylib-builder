@@ -250,7 +250,7 @@ extern "C" fn mod_on_key(ctx: *const HorizonHostContext, _key: *const c_char, _p
 
 extern "C" fn mod_on_hud(_ctx: *const HorizonHostContext) {{}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static HORIZON_MOD_VTABLE: HorizonDylibModVTable = HorizonDylibModVTable {{
     abi_version: HORIZON_DYLIB_ABI_VERSION,
     mod_id: MOD_ID_C.as_ptr() as *const c_char,
@@ -267,10 +267,10 @@ pub static HORIZON_MOD_VTABLE: HorizonDylibModVTable = HorizonDylibModVTable {{
     key_default: if KEY_DEFAULT_C.len() > 1 {{ KEY_DEFAULT_C.as_ptr() as *const c_char }} else {{ std::ptr::null() }},
 }};
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn horizon_mod_id() -> *const c_char {{ MOD_ID_C.as_ptr() as *const c_char }}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn horizon_mod_version() -> *const c_char {{ MOD_VERSION_C.as_ptr() as *const c_char }}
 
 type RegisterSettingFn = unsafe extern "C" fn(
@@ -286,7 +286,7 @@ type RegisterSettingFn = unsafe extern "C" fn(
     options_pipe: *const c_char,
 ) -> c_int;
 
-extern "C" {{
+unsafe extern "C" {{
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }}
 
@@ -319,7 +319,7 @@ impl mod_api::Registrar for BridgeRegistrar {{
     }}
 }}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn horizon_mod_register(
     register_fn: Option<extern "C" fn(*const HorizonDylibModVTable) -> c_int>,
 ) -> c_int {{
@@ -342,7 +342,7 @@ pub extern "C" fn horizon_mod_register(
     rc
 }}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn horizon_mod_init() -> c_int {{
     println!("[HorizonMod:{{}}] Real Rust mod_api::Hooks dylib initialized for iOS arm64.", "{mod_id}");
     0
@@ -637,7 +637,7 @@ def prepare_real_mod_source(extract_dir):
     cleaned = re.sub(r'(?ms)^#\[cfg\(test\)\]\s*mod\s+tests\s*\{.*\Z', '', cleaned)
     # Ensure the Hooks struct is visible to lib.rs
     cleaned = re.sub(rf'\bstruct\s+{re.escape(mod_struct)}\b', f'pub struct {mod_struct}', cleaned, count=1)
-    cleaned = "use crate::mod_api;\n" + cleaned
+    cleaned = cleaned + "\nuse crate::mod_api;\n"
     return mod_struct, cleaned
 
 
