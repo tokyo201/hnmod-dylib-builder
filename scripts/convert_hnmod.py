@@ -486,73 +486,14 @@ pub extern "C" fn horizon_mod_version() -> *const c_char {{
     MOD_VERSION_C.as_ptr() as *const c_char
 }}
 
-type RegisterSettingFn = unsafe extern "C" fn(
-    mod_id: *const c_char,
-    key: *const c_char,
-    label: *const c_char,
-    kind: u32,
-    default_f64: f64,
-    min_f64: f64,
-    max_f64: f64,
-    step_f64: f64,
-    default_u32: u32,
-    options_pipe: *const c_char,
-) -> c_int;
-
-extern "C" {{
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}}
-
-struct BridgeRegistrar {{
-    register_setting_fn: Option<RegisterSettingFn>,
-}}
-
-impl mod_api::Registrar for BridgeRegistrar {{
-    fn register_setting(&mut self, spec: mod_api::SettingSpec) -> Result<(), ()> {{
-        let Some(f) = self.register_setting_fn else {{ return Ok(()); }};
-        let Ok(k) = CString::new(spec.key) else {{ return Ok(()); }};
-        let Ok(lbl) = CString::new(spec.label) else {{ return Ok(()); }};
-        let kind: u32 = if spec.is_toggle {{ 0 }} else {{ 1 }};
-        let default_u32: u32 = u32::from(spec.default_bool);
-        unsafe {{
-            f(
-                MOD_ID_C.as_ptr() as *const c_char,
-                k.as_ptr(),
-                lbl.as_ptr(),
-                kind,
-                spec.default_f64,
-                spec.min,
-                spec.max,
-                spec.step,
-                default_u32,
-                std::ptr::null(),
-            );
-        }}
-        Ok(())
-    }}
-}}
-
 #[no_mangle]
 pub extern "C" fn horizon_mod_register(
     register_fn: Option<extern "C" fn(*const HorizonDylibModVTable) -> c_int>,
 ) -> c_int {{
-    let rc = if let Some(f) = register_fn {{
-        f(&HORIZON_MOD_VTABLE)
-    }} else {{
-        return -1;
-    }};
-    if rc == 0 {{
-        let sym = b"horizon_ios_register_dylib_setting\\0";
-        let ptr = unsafe {{ dlsym((-2isize) as *mut c_void, sym.as_ptr() as *const c_char) }};
-        let register_setting_fn = if ptr.is_null() {{
-            None
-        }} else {{
-            Some(unsafe {{ std::mem::transmute::<*mut c_void, RegisterSettingFn>(ptr) }})
-        }};
-        let mut reg = BridgeRegistrar {{ register_setting_fn }};
-        mod_api::Hooks::register(instance(), &mut reg, &mod_api::RegistrationContext);
+    if let Some(f) = register_fn {{
+        return f(&HORIZON_MOD_VTABLE);
     }}
-    rc
+    -1
 }}
 
 #[no_mangle]
