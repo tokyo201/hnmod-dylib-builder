@@ -843,7 +843,8 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
     if not sdk_dir or not os.path.exists(orig_cargo) or not os.path.exists(orig_lib):
         return False
 
-    wire_dir = crate_dir + "_wire"
+    # Use a fixed build directory so Cargo reuses cached horizon-mod-api artifacts in CARGO_TARGET_DIR
+    wire_dir = os.path.join(os.path.dirname(os.path.dirname(crate_dir)), "current_wire_mod")
     if os.path.exists(wire_dir):
         shutil.rmtree(wire_dir)
     os.makedirs(wire_dir, exist_ok=True)
