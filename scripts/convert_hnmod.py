@@ -602,12 +602,13 @@ def build_dylib_rust(crate_dir, output_dylib_path):
     if res.returncode != 0:
         return False
 
+    target_root = env.get("CARGO_TARGET_DIR") or os.path.join(crate_dir, "target")
     built_dylib = os.path.join(
-        crate_dir, "target", "aarch64-apple-ios", "release", f"lib{Path(output_dylib_path).stem}.dylib"
+        target_root, "aarch64-apple-ios", "release", f"lib{Path(output_dylib_path).stem}.dylib"
     )
     if not os.path.exists(built_dylib):
         built_dylib = os.path.join(
-            crate_dir, "target", "aarch64-apple-ios", "release", Path(output_dylib_path).name
+            target_root, "aarch64-apple-ios", "release", Path(output_dylib_path).name
         )
     if os.path.exists(built_dylib):
         shutil.copy2(built_dylib, output_dylib_path)
@@ -724,6 +725,11 @@ mod __metallic_wire_dylib {{
         let slice = unsafe {{ std::slice::from_raw_parts(ptr, len as usize) }};
         buf.clear();
         buf.extend_from_slice(slice);
+    }}
+
+    #[unsafe(no_mangle)]
+    pub fn __horizon_mod_hooks() -> Box<dyn ::mod_api::Hooks> {{
+        Box::new(super::{mod_struct}::default())
     }}
 
     #[unsafe(no_mangle)]
@@ -851,10 +857,23 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
         if os.path.isdir(src_extra):
             shutil.copytree(src_extra, os.path.join(wire_dir, extra))
 
-    # Append wire_guest C-ABI glue to src/lib.rs
+    # Append wire_guest C-ABI glue to src/lib.rs and export __horizon_mod_hooks
     lib_path = os.path.join(wire_dir, "src", "lib.rs")
     lib_txt = Path(lib_path).read_text(encoding="utf-8", errors="ignore")
-    Path(lib_path).write_text(lib_txt + WIRE_GUEST_DYLIB_GLUE.format(**fmt_args), encoding="utf-8")
+    m_hooks = re.search(r'impl\s+(?:(?:crate::)?(?:horizon_mod_api|mod_api)::)?Hooks\s+for\s+([A-Za-z_][A-Za-z0-9_]*)', lib_txt)
+    if not m_hooks:
+        return False
+    mod_struct = m_hooks.group(1)
+    lib_txt = re.sub(
+        rf'\b(?:pub(?:\([^)]*\))?\s+)?struct\s+{re.escape(mod_struct)}\b',
+        f'pub struct {mod_struct}',
+        lib_txt,
+        count=1,
+    )
+    Path(lib_path).write_text(
+        lib_txt + WIRE_GUEST_DYLIB_GLUE.format(mod_struct=mod_struct, **fmt_args),
+        encoding="utf-8",
+    )
 
     # Rewrite Cargo.toml to link real horizon-mod-api with wasm-guest + cdylib output
     mod_api_path = os.path.join(sdk_dir, "crates", "horizon-mod-api").replace("\\", "/")

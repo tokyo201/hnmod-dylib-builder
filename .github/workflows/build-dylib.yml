@@ -5,7 +5,6 @@ on:
     branches: [ "main", "master" ]
     paths:
       - "mods/**"
-      - "staging/**"
       - "scripts/**"
       - ".github/workflows/**"
   pull_request:
@@ -64,9 +63,13 @@ jobs:
         with:
           path: |
             _horizon_sdk
+            _cargo_target
             ~/.cargo/registry
             ~/.cargo/git
-          key: horizon-sdk-ae632ed-v1
+          key: horizon-sdk-ae632ed-target-v2
+          restore-keys: |
+            horizon-sdk-ae632ed-target-
+            horizon-sdk-ae632ed-
 
       - name: Fetch Horizon SDK (ae632ed)
         run: |
@@ -80,7 +83,9 @@ jobs:
             git checkout FETCH_HEAD
             cd ..
           fi
+          mkdir -p _cargo_target
           echo "HORIZON_SDK_DIR=$PWD/_horizon_sdk" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$PWD/_cargo_target" >> "$GITHUB_ENV"
 
       - name: Build On-Demand Mod or All Mods
         id: build
