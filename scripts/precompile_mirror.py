@@ -52,6 +52,7 @@ def main():
         m for m in index.get("mods", [])
         if m.get("kind") in (("native-mod",) if args.only_native else ("native-mod", "mod"))
         and m.get("file")
+        and not m.get("uses_mixins", False)
     ]
 
     done = existing_real_mods()
