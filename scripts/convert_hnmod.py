@@ -675,6 +675,215 @@ def copy_real_mod_tree(extract_dir, mod_src_dir, cleaned_lib_rs):
     Path(os.path.join(mod_src_dir, "mod.rs")).write_text(cleaned_lib_rs, encoding="utf-8")
 
 
+WIRE_GUEST_DYLIB_GLUE = """
+
+#[allow(dead_code, unused_imports)]
+mod __metallic_wire_dylib {{
+    use std::ffi::c_void;
+    use std::os::raw::{{c_char, c_int}};
+    use std::rc::Rc;
+
+    type WireReplyOverflowFn =
+        unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: u32);
+
+    type WireHostCallFn = unsafe extern "C" fn(
+        op_id: u32,
+        in_ptr: *const u8,
+        in_len: u32,
+        out_ptr: *mut u8,
+        out_cap: u32,
+        overflow_cb: Option<WireReplyOverflowFn>,
+        overflow_ctx: *mut c_void,
+    ) -> u32;
+
+    type RegisterWireModFn = unsafe extern "C" fn(
+        mod_id: *const c_char,
+        mod_name: *const c_char,
+        mod_version: *const c_char,
+        mod_description: *const c_char,
+        layout_fn: unsafe extern "C" fn() -> u64,
+        set_host_fn: unsafe extern "C" fn(WireHostCallFn),
+        input_fn: unsafe extern "C" fn(u32) -> *mut u8,
+        run_fn: unsafe extern "C" fn(u32, *mut u32) -> *const u8,
+    ) -> c_int;
+
+    unsafe extern "C" {{
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }}
+
+    const MOD_ID_C: &[u8] = concat!("{mod_id}", "\\0").as_bytes();
+    const MOD_NAME_C: &[u8] = concat!("{mod_name}", "\\0").as_bytes();
+    const MOD_VERSION_C: &[u8] = concat!("{version}", "\\0").as_bytes();
+    const MOD_DESC_C: &[u8] = concat!("{description}", "\\0").as_bytes();
+
+    unsafe extern "C" fn overflow_collect(ctx: *mut c_void, ptr: *const u8, len: u32) {{
+        if ctx.is_null() || ptr.is_null() || len == 0 {{
+            return;
+        }}
+        let buf = unsafe {{ &mut *(ctx as *mut Vec<u8>) }};
+        let slice = unsafe {{ std::slice::from_raw_parts(ptr, len as usize) }};
+        buf.clear();
+        buf.extend_from_slice(slice);
+    }}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn horizon_wire_layout() -> u64 {{
+        *::mod_api::wire::LAYOUT
+    }}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn horizon_wire_set_host(cb: WireHostCallFn) {{
+        ::mod_api::wire::guest::set(Some(Rc::new(move |op_id: u32, input: &[u8]| -> Vec<u8> {{
+            let mut stack_buf = [0u8; 4096];
+            let mut overflow: Vec<u8> = Vec::new();
+            let written = unsafe {{
+                cb(
+                    op_id,
+                    input.as_ptr(),
+                    input.len() as u32,
+                    stack_buf.as_mut_ptr(),
+                    stack_buf.len() as u32,
+                    Some(overflow_collect),
+                    (&mut overflow as *mut Vec<u8>).cast::<c_void>(),
+                )
+            }};
+            if !overflow.is_empty() {{
+                overflow
+            }} else if written > 0 && (written as usize) <= stack_buf.len() {{
+                stack_buf[..written as usize].to_vec()
+            }} else {{
+                Vec::new()
+            }}
+        }})));
+    }}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn horizon_wire_in(len: u32) -> *mut u8 {{
+        ::mod_api::wire::guest::input(len as usize)
+    }}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn horizon_wire_run(id: u32, out_len: *mut u32) -> *const u8 {{
+        let (ptr, len) = ::mod_api::wire::guest::run(id);
+        if !out_len.is_null() {{
+            unsafe {{
+                *out_len = len;
+            }}
+        }}
+        ptr
+    }}
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn horizon_mod_id() -> *const c_char {{
+        MOD_ID_C.as_ptr() as *const c_char
+    }}
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn horizon_mod_version() -> *const c_char {{
+        MOD_VERSION_C.as_ptr() as *const c_char
+    }}
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn horizon_mod_register(_legacy_register_fn: *const c_void) -> c_int {{
+        let sym = b"horizon_ios_register_wire_dylib_mod\\0";
+        let ptr = unsafe {{ dlsym((-2isize) as *mut c_void, sym.as_ptr() as *const c_char) }};
+        if ptr.is_null() {{
+            eprintln!("[HorizonWireMod:{mod_id}] host lacks horizon_ios_register_wire_dylib_mod");
+            return -1;
+        }}
+        let register_fn: RegisterWireModFn = unsafe {{ std::mem::transmute(ptr) }};
+        unsafe {{
+            register_fn(
+                MOD_ID_C.as_ptr() as *const c_char,
+                MOD_NAME_C.as_ptr() as *const c_char,
+                MOD_VERSION_C.as_ptr() as *const c_char,
+                MOD_DESC_C.as_ptr() as *const c_char,
+                horizon_wire_layout,
+                horizon_wire_set_host,
+                horizon_wire_in,
+                horizon_wire_run,
+            )
+        }}
+    }}
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn horizon_mod_init() -> c_int {{
+        println!("[HorizonWireMod:{mod_id}] Native wire_guest ARM64 dylib initialized.");
+        0
+    }}
+}}
+"""
+
+
+def find_horizon_sdk_dir():
+    """Locates the checked-out rdbtCVS/horizon SDK directory containing crates/horizon-mod-api."""
+    candidates = [
+        os.environ.get("HORIZON_SDK_DIR", ""),
+        os.path.abspath("_horizon_sdk"),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "_horizon_sdk")),
+    ]
+    for c in candidates:
+        if c and os.path.exists(os.path.join(c, "crates", "horizon-mod-api", "Cargo.toml")):
+            return os.path.abspath(c)
+    return None
+
+
+def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib, fmt_args):
+    """Compiles the mod's real Rust source against horizon-mod-api (features = ['wasm-guest'])."""
+    sdk_dir = find_horizon_sdk_dir()
+    orig_cargo = os.path.join(extract_dir, "Cargo.toml")
+    orig_src = os.path.join(extract_dir, "src")
+    orig_lib = os.path.join(orig_src, "lib.rs")
+    if not sdk_dir or not os.path.exists(orig_cargo) or not os.path.exists(orig_lib):
+        return False
+
+    wire_dir = crate_dir + "_wire"
+    if os.path.exists(wire_dir):
+        shutil.rmtree(wire_dir)
+    os.makedirs(wire_dir, exist_ok=True)
+
+    # Copy full src/ tree untouched
+    shutil.copytree(orig_src, os.path.join(wire_dir, "src"))
+
+    # Copy any extra asset/data dirs that include_bytes!/include_str! might reference
+    for extra in ("assets", "data", "resources"):
+        src_extra = os.path.join(extract_dir, extra)
+        if os.path.isdir(src_extra):
+            shutil.copytree(src_extra, os.path.join(wire_dir, extra))
+
+    # Append wire_guest C-ABI glue to src/lib.rs
+    lib_path = os.path.join(wire_dir, "src", "lib.rs")
+    lib_txt = Path(lib_path).read_text(encoding="utf-8", errors="ignore")
+    Path(lib_path).write_text(lib_txt + WIRE_GUEST_DYLIB_GLUE.format(**fmt_args), encoding="utf-8")
+
+    # Rewrite Cargo.toml to link real horizon-mod-api with wasm-guest + cdylib output
+    mod_api_path = os.path.join(sdk_dir, "crates", "horizon-mod-api").replace("\\", "/")
+    cargo_txt = Path(orig_cargo).read_text(encoding="utf-8", errors="ignore")
+    cargo_txt = re.sub(
+        r'(?m)^horizon-mod-api\s*=.*$',
+        f'horizon-mod-api = {{ path = "{mod_api_path}", features = ["wasm-guest"] }}',
+        cargo_txt,
+    )
+    cargo_txt = re.sub(
+        r'(?m)^mod_api\s*=\s*\{[^\n]*package\s*=\s*"horizon-mod-api"[^\n]*\}$',
+        f'mod_api = {{ package = "horizon-mod-api", path = "{mod_api_path}", features = ["wasm-guest"] }}',
+        cargo_txt,
+    )
+    # Remove any existing [lib] section so we cleanly declare cdylib
+    cargo_txt = re.sub(r'(?ms)^\[lib\]\s*(?:(?!^\[).)*', '', cargo_txt)
+    cargo_txt = cargo_txt.rstrip() + f'\n\n[lib]\nname = "{crate_name}"\ncrate-type = ["cdylib"]\n\n[workspace]\n'
+    Path(os.path.join(wire_dir, "Cargo.toml")).write_text(cargo_txt, encoding="utf-8")
+
+    print(f"[*] Compiling REAL horizon-mod-api (wire_guest) crate for '{fmt_args['mod_id']}'...")
+    if build_dylib_rust(wire_dir, output_dylib) and os.path.exists(output_dylib):
+        codesign_dylib(output_dylib)
+        size_kb = os.path.getsize(output_dylib) / 1024.0
+        print(f"[✓] SUCCESS (REAL WIRE_GUEST): Built {output_dylib} ({size_kb:.1f} KB)")
+        return True
+    print(f"[!] Real wire_guest build failed for '{fmt_args['mod_id']}'; trying shim fallback...")
+    return False
+
+
 def convert_single_hnmod(hnmod_file, output_dir, work_dir):
     """Converts a single .hnmod file into a .dylib."""
     hnmod_name = Path(hnmod_file).stem
@@ -708,7 +917,11 @@ def convert_single_hnmod(hnmod_file, output_dir, work_dir):
         has_zoom="true" if has_zoom else "false",
     )
 
-    # First try compiling the mod's REAL src/ tree against our C-ABI mod_api shim
+    # 1. Preferred: compile the mod's 100% real Rust source against horizon-mod-api (wasm-guest)
+    if build_real_wire_guest_dylib(mod_work_dir, crate_dir, crate_name, output_dylib, fmt_args):
+        return True
+
+    # 2. Fallback: compile against our C-ABI mod_api shim
     mod_struct, cleaned_src = prepare_real_mod_source(mod_work_dir)
     if mod_struct and cleaned_src:
         print(f"[*] Compiling REAL mod_api::Hooks source (struct {mod_struct}) for '{mod_id}'...")

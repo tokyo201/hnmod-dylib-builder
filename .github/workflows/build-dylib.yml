@@ -59,6 +59,29 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
+      - name: Cache Horizon SDK & Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            _horizon_sdk
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: horizon-sdk-ae632ed-v1
+
+      - name: Fetch Horizon SDK (ae632ed)
+        run: |
+          if [ ! -f "_horizon_sdk/crates/horizon-mod-api/Cargo.toml" ]; then
+            rm -rf _horizon_sdk
+            mkdir -p _horizon_sdk
+            cd _horizon_sdk
+            git init
+            git remote add origin https://github.com/rdbtCVS/horizon.git
+            git fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc
+            git checkout FETCH_HEAD
+            cd ..
+          fi
+          echo "HORIZON_SDK_DIR=$PWD/_horizon_sdk" >> "$GITHUB_ENV"
+
       - name: Build On-Demand Mod or All Mods
         id: build
         env:
