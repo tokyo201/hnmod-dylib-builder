@@ -1,0 +1,85 @@
+name: Precompile Horizon Mirror Mods
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Number of pending mods to compile in this batch'
+        required: false
+        default: '25'
+        type: string
+      offset:
+        description: 'Offset into pending mods list'
+        required: false
+        default: '0'
+        type: string
+      only_native:
+        description: 'Only compile native-mod entries'
+        required: false
+        default: 'false'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  precompile-batch:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Cache Horizon SDK & Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            _horizon_sdk
+            _cargo_target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: horizon-sdk-ae632ed-target-v2
+          restore-keys: |
+            horizon-sdk-ae632ed-target-
+            horizon-sdk-ae632ed-
+
+      - name: Fetch Horizon SDK (ae632ed)
+        run: |
+          if [ ! -f "_horizon_sdk/crates/horizon-mod-api/Cargo.toml" ]; then
+            rm -rf _horizon_sdk
+            mkdir -p _horizon_sdk
+            cd _horizon_sdk
+            git init
+            git remote add origin https://github.com/rdbtCVS/horizon.git
+            git fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc
+            git checkout FETCH_HEAD
+            cd ..
+          fi
+          mkdir -p _cargo_target
+          echo "HORIZON_SDK_DIR=$PWD/_horizon_sdk" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$PWD/_cargo_target" >> "$GITHUB_ENV"
+
+      - name: Precompile Mirror Batch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.only_native }}" = "true" ]; then
+            EXTRA="--only-native"
+          fi
+          python3 scripts/precompile_mirror.py --limit "${{ inputs.limit || '25' }}" --offset "${{ inputs.offset || '0' }}" $EXTRA
