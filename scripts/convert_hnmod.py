@@ -733,7 +733,7 @@ mod __metallic_wire_dylib {{
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn horizon_wire_set_host(cb: WireHostCallFn) {{
-        ::mod_api::wire::guest::set(Some(Rc::new(move |op_id: u32, input: &[u8]| -> Vec<u8> {{
+        ::mod_api::wire::guest::set_transport(Some(Rc::new(move |op_id: u32, input: &[u8]| -> Vec<u8> {{
             let mut stack_buf = [0u8; 4096];
             let mut overflow: Vec<u8> = Vec::new();
             let written = unsafe {{
