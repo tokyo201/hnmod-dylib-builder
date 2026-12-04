@@ -622,23 +622,57 @@ def codesign_dylib(dylib_path):
         subprocess.run(["codesign", "-s", "-", "--force", dylib_path], check=False)
 
 
+def rewrite_mod_api_imports(src: str, is_root: bool = False) -> str:
+    """Redirect horizon_mod_api imports to our crate::mod_api C-ABI shim without duplicate imports."""
+    cleaned = re.sub(r'#\[\s*(?:horizon_mod_api|mod_api)::horizon_mod\s*\]', '', src)
+    cleaned = re.sub(r'(?ms)^#\[cfg\(test\)\]\s*mod\s+tests\s*\{.*\Z', '', cleaned)
+    cleaned = re.sub(r'\buse\s+horizon_mod_api\s+as\s+mod_api\s*;', 'use crate::mod_api;', cleaned)
+    cleaned = re.sub(r'\buse\s+horizon_mod_api::', 'use crate::mod_api::', cleaned)
+    cleaned = re.sub(r'\bhorizon_mod_api::', 'crate::mod_api::', cleaned)
+    if is_root:
+        has_mod_api_import = bool(re.search(r'\buse\s+(?:crate::)?mod_api\b|\bas\s+mod_api\b', cleaned))
+        if not has_mod_api_import:
+            cleaned = cleaned + "\nuse crate::mod_api;\n"
+    return cleaned
+
+
 def prepare_real_mod_source(extract_dir):
-    """If src/lib.rs implements mod_api::Hooks for a struct, prepare it for direct compilation."""
+    """If src/lib.rs implements mod_api::Hooks for a struct, prepare the full src/ tree for compilation."""
     lib_rs = os.path.join(extract_dir, "src", "lib.rs")
     if not os.path.exists(lib_rs):
         return None, None
     src = Path(lib_rs).read_text(encoding="utf-8", errors="ignore")
-    m = re.search(r'impl\s+Hooks\s+for\s+([A-Za-z_][A-Za-z0-9_]*)', src)
+    m = re.search(r'impl\s+(?:(?:crate::)?(?:horizon_mod_api|mod_api)::)?Hooks\s+for\s+([A-Za-z_][A-Za-z0-9_]*)', src)
     if not m:
         return None, None
     mod_struct = m.group(1)
-    # Strip proc-macro attribute and unit tests module
-    cleaned = re.sub(r'#\[\s*mod_api::horizon_mod\s*\]', '', src)
-    cleaned = re.sub(r'(?ms)^#\[cfg\(test\)\]\s*mod\s+tests\s*\{.*\Z', '', cleaned)
+    cleaned = rewrite_mod_api_imports(src, is_root=True)
     # Ensure the Hooks struct is visible to lib.rs
-    cleaned = re.sub(rf'\bstruct\s+{re.escape(mod_struct)}\b', f'pub struct {mod_struct}', cleaned, count=1)
-    cleaned = cleaned + "\nuse crate::mod_api;\n"
+    cleaned = re.sub(rf'\b(?:pub(?:\([^)]*\))?\s+)?struct\s+{re.escape(mod_struct)}\b', f'pub struct {mod_struct}', cleaned, count=1)
     return mod_struct, cleaned
+
+
+def copy_real_mod_tree(extract_dir, mod_src_dir, cleaned_lib_rs):
+    """Copies the mod's full src/ tree into src/mod_src/ (lib.rs -> mod.rs) so sibling modules resolve."""
+    orig_src_dir = os.path.join(extract_dir, "src")
+    if os.path.exists(mod_src_dir):
+        shutil.rmtree(mod_src_dir)
+    os.makedirs(mod_src_dir, exist_ok=True)
+    for root_dir, _, files in os.walk(orig_src_dir):
+        rel_dir = os.path.relpath(root_dir, orig_src_dir)
+        dst_dir = mod_src_dir if rel_dir == "." else os.path.join(mod_src_dir, rel_dir)
+        os.makedirs(dst_dir, exist_ok=True)
+        for fname in files:
+            src_file = os.path.join(root_dir, fname)
+            if rel_dir == "." and fname == "lib.rs":
+                continue
+            dst_file = os.path.join(dst_dir, fname)
+            if fname.endswith(".rs"):
+                txt = Path(src_file).read_text(encoding="utf-8", errors="ignore")
+                Path(dst_file).write_text(rewrite_mod_api_imports(txt, is_root=False), encoding="utf-8")
+            else:
+                shutil.copy2(src_file, dst_file)
+    Path(os.path.join(mod_src_dir, "mod.rs")).write_text(cleaned_lib_rs, encoding="utf-8")
 
 
 def convert_single_hnmod(hnmod_file, output_dir, work_dir):
@@ -674,14 +708,14 @@ def convert_single_hnmod(hnmod_file, output_dir, work_dir):
         has_zoom="true" if has_zoom else "false",
     )
 
-    # First try compiling the mod's REAL src/lib.rs against our C-ABI mod_api shim
+    # First try compiling the mod's REAL src/ tree against our C-ABI mod_api shim
     mod_struct, cleaned_src = prepare_real_mod_source(mod_work_dir)
     if mod_struct and cleaned_src:
         print(f"[*] Compiling REAL mod_api::Hooks source (struct {mod_struct}) for '{mod_id}'...")
         with open(os.path.join(crate_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
             f.write(CARGO_TOML_TEMPLATE.format(crate_name=crate_name, cargo_version=normalize_cargo_version(version), edition="2024"))
-        with open(os.path.join(src_dir, "mod_src.rs"), "w", encoding="utf-8") as f:
-            f.write(cleaned_src)
+        mod_src_dir = os.path.join(src_dir, "mod_src")
+        copy_real_mod_tree(mod_work_dir, mod_src_dir, cleaned_src)
         with open(os.path.join(src_dir, "lib.rs"), "w", encoding="utf-8") as f:
             f.write(REAL_MOD_SHIM_TEMPLATE.format(mod_struct=mod_struct, **fmt_args))
         if build_dylib_rust(crate_dir, output_dylib) and os.path.exists(output_dylib):
@@ -690,9 +724,8 @@ def convert_single_hnmod(hnmod_file, output_dir, work_dir):
             print(f"[✓] SUCCESS (REAL MOD LOGIC): Built {output_dylib} ({size_kb:.1f} KB)")
             return True
         print(f"[!] Real src/lib.rs build failed for '{mod_id}'; falling back to metadata bridge template...")
-        mod_src_path = os.path.join(src_dir, "mod_src.rs")
-        if os.path.exists(mod_src_path):
-            os.remove(mod_src_path)
+        if os.path.exists(mod_src_dir):
+            shutil.rmtree(mod_src_dir)
 
     with open(os.path.join(crate_dir, "Cargo.toml"), "w", encoding="utf-8") as f:
         f.write(
