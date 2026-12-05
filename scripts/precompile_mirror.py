@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--limit", type=int, default=25, help="Max mods to attempt per run")
     parser.add_argument("--offset", type=int, default=0, help="Start offset in remaining mods list")
     parser.add_argument("--only-native", action="store_true", help="Only compile kind=native-mod")
+    parser.add_argument("--force", action="store_true", help="Recompile mods even if already in compiled-mods")
     args = parser.parse_args()
 
     index = fetch_json(INDEX_URL)
@@ -55,7 +56,7 @@ def main():
         and not m.get("uses_mixins", False)
     ]
 
-    done = existing_real_mods()
+    done = set() if args.force else existing_real_mods()
     pending = [m for m in all_mods if m.get("id", "").lower() not in done]
     print(f"[*] Mirror mods: {len(all_mods)} total, {len(done)} already real wire_guest, {len(pending)} pending.")
 

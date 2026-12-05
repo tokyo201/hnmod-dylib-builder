@@ -770,7 +770,15 @@ mod __metallic_wire_dylib {{
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn horizon_wire_run(id: u32, out_len: *mut u32) -> *const u8 {{
-        let (ptr, len) = ::mod_api::wire::guest::run(id);
+        let (ptr, len) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+            ::mod_api::wire::guest::run(id)
+        }})) {{
+            Ok(res) => res,
+            Err(_) => {{
+                eprintln!("[HorizonWireMod:{mod_id}] caught panic in hook id={{id}}; returning REFUSED");
+                (std::ptr::null(), ::mod_api::wire::REFUSED)
+            }}
+        }};
         if !out_len.is_null() {{
             unsafe {{
                 *out_len = len;
@@ -834,6 +842,21 @@ def find_horizon_sdk_dir():
     return None
 
 
+def patch_sdk_wire_guest_slots(sdk_dir):
+    """Patch horizon-mod-vocab's slot_keys! so aarch64-apple-ios wire_guest dylibs decode
+    host-issued registry key slots (BlockKey, ItemKey, FluidKey, etc.) just like wasm32 guests,
+    instead of checking them against the dylib's own empty local registry table."""
+    wire_types = os.path.join(sdk_dir, "crates", "horizon-mod-vocab", "src", "wire", "wire_types.rs")
+    if not os.path.exists(wire_types):
+        return
+    txt = Path(wire_types).read_text(encoding="utf-8", errors="ignore")
+    target = '{ Self::from_slot(slot).map_err(WireError::Invalid) }'
+    if target in txt:
+        txt = txt.replace(target, '{ Ok(Self(slot)) }')
+        Path(wire_types).write_text(txt, encoding="utf-8")
+        print("[*] Patched horizon-mod-vocab slot_keys! for native iOS wire_guest dylib decoding.")
+
+
 def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib, fmt_args):
     """Compiles the mod's real Rust source against horizon-mod-api (features = ['wasm-guest'])."""
     sdk_dir = find_horizon_sdk_dir()
@@ -842,6 +865,8 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
     orig_lib = os.path.join(orig_src, "lib.rs")
     if not sdk_dir or not os.path.exists(orig_cargo) or not os.path.exists(orig_lib):
         return False
+
+    patch_sdk_wire_guest_slots(sdk_dir)
 
     # Use a fixed build directory so Cargo reuses cached horizon-mod-api artifacts in CARGO_TARGET_DIR
     wire_dir = os.path.join(os.path.dirname(os.path.dirname(crate_dir)), "current_wire_mod")
@@ -889,6 +914,8 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
         f'mod_api = {{ package = "horizon-mod-api", path = "{mod_api_path}", features = ["wasm-guest"] }}',
         cargo_txt,
     )
+    # Ensure panic = "unwind" so horizon_wire_run's catch_unwind protects the host app
+    cargo_txt = re.sub(r'(?m)^\s*panic\s*=\s*"abort"\s*$', 'panic = "unwind"', cargo_txt)
     # Remove any existing [lib] section so we cleanly declare cdylib
     cargo_txt = re.sub(r'(?ms)^\[lib\]\s*(?:(?!^\[).)*', '', cargo_txt)
     cargo_txt = cargo_txt.rstrip() + f'\n\n[lib]\nname = "{crate_name}"\ncrate-type = ["cdylib"]\n\n[workspace]\n'
