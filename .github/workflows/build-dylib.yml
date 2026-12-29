@@ -66,20 +66,20 @@ jobs:
             _cargo_target
             ~/.cargo/registry
             ~/.cargo/git
-          key: horizon-sdk-ae632ed-target-v2
+          key: horizon-sdk-dcbdcd0-target-v1
           restore-keys: |
-            horizon-sdk-ae632ed-target-
-            horizon-sdk-ae632ed-
+            horizon-sdk-dcbdcd0-target-
+            horizon-sdk-dcbdcd0-
 
-      - name: Fetch Horizon SDK (ae632ed)
+      - name: Fetch Horizon SDK (dcbdcd0)
         run: |
           if [ ! -f "_horizon_sdk/crates/horizon-mod-api/Cargo.toml" ]; then
             rm -rf _horizon_sdk
             mkdir -p _horizon_sdk
             cd _horizon_sdk
             git init
-            git remote add origin https://github.com/rdbtCVS/horizon.git
-            git fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc
+            git remote add origin https://github.com/horizon-rust/horizon.git
+            git fetch --depth 1 origin dcbdcd0f44c7f364cf0f11eca25f417a5657e95e
             git checkout FETCH_HEAD
             cd ..
           fi
