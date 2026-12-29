@@ -49,14 +49,17 @@ def main():
 
     index = fetch_json(INDEX_URL)
     mirror_base = index.get("mirror_base", "https://horizon-mirror.nikitagrimm.de/mods").rstrip("/")
+    # A mixin mod's mixins can't go into a dylib, so new ones are left out. Those that already
+    # have a dylib in the release are still renewed, or they would stay on an old Horizon.
+    released = existing_real_mods()
     all_mods = [
         m for m in index.get("mods", [])
         if m.get("kind") in (("native-mod",) if args.only_native else ("native-mod", "mod"))
         and m.get("file")
-        and not m.get("uses_mixins", False)
+        and (not m.get("uses_mixins", False) or m.get("id", "").lower() in released)
     ]
 
-    done = set() if args.force else existing_real_mods()
+    done = set() if args.force else released
     pending = [m for m in all_mods if m.get("id", "").lower() not in done]
     print(f"[*] Mirror mods: {len(all_mods)} total, {len(done)} already real wire_guest, {len(pending)} pending.")
 
@@ -95,7 +98,7 @@ def main():
             os.remove(dylib_path)
 
         res = subprocess.run(
-            [sys.executable, "scripts/convert_hnmod.py", "--input", local_hmod, "--output", "artifacts"],
+            [sys.executable, "scripts/convert_hnmod.py", "--real-only", "--input", local_hmod, "--output", "artifacts"],
             check=False,
         )
         if res.returncode == 0 and os.path.exists(dylib_path) and os.path.getsize(dylib_path) >= MIN_REAL_DYLIB_BYTES:

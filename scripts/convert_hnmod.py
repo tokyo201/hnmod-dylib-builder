@@ -592,12 +592,12 @@ def extract_hnmod(hnmod_path, extract_dir):
 def build_dylib_rust(crate_dir, output_dylib_path):
     """Builds using cargo for aarch64-apple-ios target."""
     print(f"[*] Compiling crate in {crate_dir} targeting aarch64-apple-ios...")
-    cmd = ["cargo", "build", "--target", "aarch64-apple-ios", "--release"]
+    # The library name goes to the mod's own crate only. In RUSTFLAGS it would differ for every
+    # mod, and Cargo would compile the whole Horizon API again each time.
+    cmd = ["cargo", "rustc", "--lib", "--target", "aarch64-apple-ios", "--release", "--",
+           "-C", "link-arg=-Wl,-install_name,@rpath/{}".format(os.path.basename(output_dylib_path))]
     env = os.environ.copy()
     env["IPHONEOS_DEPLOYMENT_TARGET"] = "15.0"
-    env["RUSTFLAGS"] = "-C link-arg=-dynamiclib -C link-arg=-install_name -C link-arg=@rpath/{}".format(
-        os.path.basename(output_dylib_path)
-    )
     res = subprocess.run(cmd, cwd=crate_dir, env=env)
     if res.returncode != 0:
         return False
@@ -621,6 +621,8 @@ def codesign_dylib(dylib_path):
     if shutil.which("codesign"):
         print(f"[*] Ad-hoc codesigning {dylib_path}...")
         subprocess.run(["codesign", "-s", "-", "--force", dylib_path], check=False)
+    elif shutil.which("ldid"):
+        subprocess.run(["ldid", "-S", dylib_path], check=False)
 
 
 def rewrite_mod_api_imports(src: str, is_root: bool = False) -> str:
@@ -830,7 +832,7 @@ mod __metallic_wire_dylib {{
 
 
 def find_horizon_sdk_dir():
-    """Locates the checked-out rdbtCVS/horizon SDK directory containing crates/horizon-mod-api."""
+    """Locates the checked-out Horizon SDK directory containing crates/horizon-mod-api."""
     candidates = [
         os.environ.get("HORIZON_SDK_DIR", ""),
         os.path.abspath("_horizon_sdk"),
@@ -843,18 +845,33 @@ def find_horizon_sdk_dir():
 
 
 def patch_sdk_wire_guest_slots(sdk_dir):
-    """Patch horizon-mod-vocab's slot_keys! so aarch64-apple-ios wire_guest dylibs decode
-    host-issued registry key slots (BlockKey, ItemKey, FluidKey, etc.) just like wasm32 guests,
-    instead of checking them against the dylib's own empty local registry table."""
-    wire_types = os.path.join(sdk_dir, "crates", "horizon-mod-vocab", "src", "wire", "wire_types.rs")
-    if not os.path.exists(wire_types):
-        return
-    txt = Path(wire_types).read_text(encoding="utf-8", errors="ignore")
-    target = '{ Self::from_slot(slot).map_err(WireError::Invalid) }'
-    if target in txt:
-        txt = txt.replace(target, '{ Ok(Self(slot)) }')
-        Path(wire_types).write_text(txt, encoding="utf-8")
-        print("[*] Patched horizon-mod-vocab slot_keys! for native iOS wire_guest dylib decoding.")
+    """Let a mod dylib take the game's registry numbers (BlockKey, ItemKey, EntityTypeKey, ...)
+    as they come, like a wasm mod does: its own registry tables are empty and can't check them.
+
+    The change goes into the `from_slot` functions and never into src/wire/: Horizon hashes the
+    code there into the version number the game compares, so a mod built with an edited wire file
+    is refused by the game ("it was built for another Horizon version")."""
+    vocab = Path(sdk_dir, "crates", "horizon-mod-vocab", "src")
+    head = re.compile(r"pub\(crate\) fn from_slot\(slot: u(?:32|64)\) -> Result<Self, &'static str> \{")
+    changed = 0
+    for path in sorted(vocab.rglob("*.rs")):
+        if "wire" in path.relative_to(vocab).parts:
+            continue
+        txt = path.read_text(encoding="utf-8")
+        before, pos = txt, 0
+        while m := head.search(txt, pos):
+            depth, end = 1, m.end()
+            while depth:
+                depth += {"{": 1, "}": -1}.get(txt[end], 0)
+                end += 1
+            if txt[m.end():end - 1].strip() != "Ok(Self(slot))":
+                txt = txt[:m.end()] + " Ok(Self(slot)) }" + txt[end:]
+                changed += 1
+            pos = m.end()
+        if txt != before:
+            path.write_text(txt, encoding="utf-8")
+    if changed:
+        print(f"[*] Patched {changed} registry number checks in the Horizon SDK for mod dylibs.")
 
 
 def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib, fmt_args):
@@ -877,52 +894,85 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
     # Copy full src/ tree untouched
     shutil.copytree(orig_src, os.path.join(wire_dir, "src"))
 
-    # Copy any extra asset/data dirs that include_bytes!/include_str! might reference
-    for extra in ("assets", "data", "resources"):
+    # Copy the mod's other folders: include_bytes!/include_str! and helper crates may point at them
+    for extra in sorted(os.listdir(extract_dir)):
         src_extra = os.path.join(extract_dir, extra)
-        if os.path.isdir(src_extra):
+        if os.path.isdir(src_extra) and extra not in ("src", "target", ".git", ".horizon", crate_name):
             shutil.copytree(src_extra, os.path.join(wire_dir, extra))
 
     # Append wire_guest C-ABI glue to src/lib.rs and export __horizon_mod_hooks
     lib_path = os.path.join(wire_dir, "src", "lib.rs")
     lib_txt = Path(lib_path).read_text(encoding="utf-8", errors="ignore")
-    m_hooks = re.search(r'impl\s+(?:(?:crate::)?(?:horizon_mod_api|mod_api)::)?Hooks\s+for\s+([A-Za-z_][A-Za-z0-9_]*)', lib_txt)
+    hooks_re = r'impl\s+(?:(?:crate::)?(?:horizon_mod_api|mod_api)::)?Hooks\s+for\s+([A-Za-z_][A-Za-z0-9_]*)'
+    # The mod's main struct is usually in lib.rs, but it may be in any module of the mod.
+    hooks_file, m_hooks = lib_path, re.search(hooks_re, lib_txt)
+    if not m_hooks:
+        for f in sorted(Path(wire_dir, "src").rglob("*.rs")):
+            m_hooks = re.search(hooks_re, f.read_text(encoding="utf-8", errors="ignore"))
+            if m_hooks:
+                hooks_file = str(f)
+                break
     if not m_hooks:
         return False
     mod_struct = m_hooks.group(1)
-    lib_txt = re.sub(
-        rf'\b(?:pub(?:\([^)]*\))?\s+)?struct\s+{re.escape(mod_struct)}\b',
-        f'pub struct {mod_struct}',
-        lib_txt,
-        count=1,
-    )
+    def make_public(txt):
+        return re.sub(
+            rf'\b(?:pub(?:\([^)]*\))?\s+)?struct\s+{re.escape(mod_struct)}\b',
+            f'pub struct {mod_struct}',
+            txt,
+            count=1,
+        )
+    if hooks_file == lib_path:
+        lib_txt = make_public(lib_txt)
+    else:
+        f = Path(hooks_file)
+        f.write_text(make_public(f.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
+        parts = list(f.relative_to(Path(wire_dir, "src")).with_suffix("").parts)
+        if parts[-1] == "mod":
+            parts.pop()
+        mod_struct = "::".join(parts + [mod_struct])
+    # The glue below needs unsafe code, also in mods that forbid it for themselves.
+    lib_txt = re.sub(r'(?m)^\s*#!\[(?:forbid|deny)\(unsafe_code\)\]\s*$', '', lib_txt)
     Path(lib_path).write_text(
         lib_txt + WIRE_GUEST_DYLIB_GLUE.format(mod_struct=mod_struct, **fmt_args),
         encoding="utf-8",
     )
 
-    # Rewrite Cargo.toml to link real horizon-mod-api with wasm-guest + cdylib output
+    # Link the real horizon-mod-api with wasm-guest, in the mod and in its helper crates
     mod_api_path = os.path.join(sdk_dir, "crates", "horizon-mod-api").replace("\\", "/")
-    cargo_txt = Path(orig_cargo).read_text(encoding="utf-8", errors="ignore")
-    cargo_txt = re.sub(
-        r'(?m)^horizon-mod-api\s*=.*$',
-        f'horizon-mod-api = {{ path = "{mod_api_path}", features = ["wasm-guest"] }}',
-        cargo_txt,
-    )
-    cargo_txt = re.sub(
-        r'(?m)^mod_api\s*=\s*\{[^\n]*package\s*=\s*"horizon-mod-api"[^\n]*\}$',
-        f'mod_api = {{ package = "horizon-mod-api", path = "{mod_api_path}", features = ["wasm-guest"] }}',
-        cargo_txt,
-    )
+
+    def use_our_api(txt):
+        txt = re.sub(
+            r'(?m)^horizon-mod-api\s*=.*$',
+            f'horizon-mod-api = {{ path = "{mod_api_path}", features = ["wasm-guest"] }}',
+            txt,
+        )
+        return re.sub(
+            r'(?m)^mod_api\s*=\s*\{[^\n]*package\s*=\s*"horizon-mod-api"[^\n]*\}$',
+            f'mod_api = {{ package = "horizon-mod-api", path = "{mod_api_path}", features = ["wasm-guest"] }}',
+            txt,
+        )
+
+    for helper in Path(wire_dir).rglob("Cargo.toml"):
+        helper.write_text(use_our_api(helper.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
+    cargo_txt = use_our_api(Path(orig_cargo).read_text(encoding="utf-8", errors="ignore"))
     # Ensure panic = "unwind" so horizon_wire_run's catch_unwind protects the host app
     cargo_txt = re.sub(r'(?m)^\s*panic\s*=\s*"abort"\s*$', 'panic = "unwind"', cargo_txt)
     # Remove any existing [lib] section so we cleanly declare cdylib
     cargo_txt = re.sub(r'(?ms)^\[lib\]\s*(?:(?!^\[).)*', '', cargo_txt)
+    # A second [workspace] is an error, and [lints] may forbid the unsafe glue
+    cargo_txt = re.sub(r'(?ms)^\[(?:workspace|lints)(?:\.[^\]]*)?\]\s*(?:(?!^\[).)*', '', cargo_txt)
     cargo_txt = cargo_txt.rstrip() + f'\n\n[lib]\nname = "{crate_name}"\ncrate-type = ["cdylib"]\n\n[workspace]\n'
     Path(os.path.join(wire_dir, "Cargo.toml")).write_text(cargo_txt, encoding="utf-8")
 
     print(f"[*] Compiling REAL horizon-mod-api (wire_guest) crate for '{fmt_args['mod_id']}'...")
-    if build_dylib_rust(wire_dir, output_dylib) and os.path.exists(output_dylib):
+    built = build_dylib_rust(wire_dir, output_dylib)
+    lock = os.path.join(extract_dir, "Cargo.lock")
+    if not built and os.path.exists(lock):
+        print("[*] Trying again with the package versions the mod was made with (Cargo.lock)...")
+        shutil.copy2(lock, os.path.join(wire_dir, "Cargo.lock"))
+        built = build_dylib_rust(wire_dir, output_dylib)
+    if built and os.path.exists(output_dylib):
         codesign_dylib(output_dylib)
         size_kb = os.path.getsize(output_dylib) / 1024.0
         print(f"[✓] SUCCESS (REAL WIRE_GUEST): Built {output_dylib} ({size_kb:.1f} KB)")
@@ -931,7 +981,7 @@ def build_real_wire_guest_dylib(extract_dir, crate_dir, crate_name, output_dylib
     return False
 
 
-def convert_single_hnmod(hnmod_file, output_dir, work_dir):
+def convert_single_hnmod(hnmod_file, output_dir, work_dir, real_only=False):
     """Converts a single .hnmod file into a .dylib."""
     hnmod_name = Path(hnmod_file).stem
     print(f"\n========================================================")
@@ -967,6 +1017,10 @@ def convert_single_hnmod(hnmod_file, output_dir, work_dir):
     # 1. Preferred: compile the mod's 100% real Rust source against horizon-mod-api (wasm-guest)
     if build_real_wire_guest_dylib(mod_work_dir, crate_dir, crate_name, output_dylib, fmt_args):
         return True
+
+    if real_only:
+        print(f"[!] FAILED to compile the real code of {hnmod_file}")
+        return False
 
     # 2. Fallback: compile against our C-ABI mod_api shim
     mod_struct, cleaned_src = prepare_real_mod_source(mod_work_dir)
@@ -1016,6 +1070,7 @@ def main():
     parser.add_argument("--output", "--output-dir", "-o", dest="output", default="artifacts", help="Output directory for .dylib files")
     parser.add_argument("--work-dir", "-w", default="_build_tmp", help="Temporary working directory")
     parser.add_argument("--all", "-a", action="store_true", help="Convert all .hnmod files found in mods-dir")
+    parser.add_argument("--real-only", action="store_true", help="Fail instead of building an empty stand-in when the mod's own code does not compile")
     args = parser.parse_args()
 
     output_dir = os.path.abspath(args.output)
@@ -1038,7 +1093,7 @@ def main():
     print(f"[*] Found {len(targets)} mod(s) to convert.")
     built_count = 0
     for t in targets:
-        if convert_single_hnmod(t, output_dir, work_dir):
+        if convert_single_hnmod(t, output_dir, work_dir, args.real_only):
             built_count += 1
 
     print(f"\n[*] Build Complete: {built_count}/{len(targets)} dylib(s) generated in: {output_dir}")
